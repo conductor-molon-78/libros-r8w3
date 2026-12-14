@@ -461,6 +461,7 @@ function renderSheet() {
   else if (sh.type === 'kindle') body = `<h2>Enviar a Kindle</h2><p class="lead">Elige el archivo de «${esc(sh.title)}» en Archivos → Dropbox → Libros. Después se abrirá el menú Compartir: elige Gmail y escribe la dirección del Kindle.</p>
       ${sh.file ? `<button class="btn btn-primary btn-block" style="margin-top:18px" data-act="kindle-share">${I.send}Compartir «${esc(sh.file.name)}»</button>` : `<button class="btn btn-primary btn-block" style="margin-top:18px" data-act="kindle-pick">Elegir el archivo</button>`}
       <button class="btn btn-text btn-block" data-act="close-sheet">Cancelar</button>`;
+  else if (sh.type === 'waiting') body = `<h2>Elige la carpeta</h2><p class="lead">En Archivos: Explorar → Dropbox → Libros y toca «Abrir».</p><p class="note">${I.info}<span>Después, el iPhone descargará los libros de Dropbox. Con muchos libros puede tardar unos minutos: deja la pantalla encendida y no cierres la app. Cuando termine, verás el resumen de cambios.</span></p><button class="btn btn-text btn-block" style="margin-top:12px" data-act="close-sheet">Cancelar</button>`;
   else if (sh.type === 'message') body = `<h2>${esc(sh.title)}</h2><p class="lead">${esc(sh.text)}</p><button class="btn btn-primary btn-block" style="margin-top:18px" data-act="close-sheet">Entendido</button>`;
   el.innerHTML = `<div class="scrim" data-act="${sh.type === 'progress' ? '' : 'close-sheet'}"></div><section class="sheet" role="dialog"><div class="handle"></div>${body}</section>`;
 }
@@ -608,6 +609,25 @@ async function applySync(diff) {
   await flush();
   await setDoc(doc(db, 'members', S.user.uid), { lastSync: Date.now() }, { merge: true });
   openSheet({ type: 'done', added: nAdded, modified: nMod, removed: diff.removed.length, errors });
+}
+
+// Un selector nuevo en cada uso evita que el iPhone se quede bloqueado con el anterior.
+function freshInput(id, folder) {
+  const old = document.getElementById(id);
+  if (old) old.remove();
+  const inp = document.createElement('input');
+  inp.type = 'file'; inp.id = id;
+  if (folder) { inp.setAttribute('webkitdirectory', ''); inp.multiple = true; }
+  else inp.accept = '.epub,application/epub+zip';
+  inp.style.cssText = 'position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0';
+  inp.addEventListener('cancel', () => { if (S.sheet && S.sheet.type === 'waiting') closeSheet(); });
+  document.body.append(inp);
+  return inp;
+}
+function pickFolder() {
+  const inp = freshInput('folderInput', true);
+  openSheet({ type: 'waiting' });
+  inp.click();
 }
 
 // ---------- Lecturas ----------
@@ -768,7 +788,7 @@ document.addEventListener('click', async (ev) => {
     case 'logout': closeSheet(); stopListeners(); await signOut(auth); break;
     case 'create-library': createLibrary(); break;
     case 'join': joinWithCode(document.getElementById('code').value); break;
-    case 'sync': document.getElementById('folderInput').value = ''; document.getElementById('folderInput').click(); break;
+    case 'sync': pickFolder(); break;
     case 'sync-apply': { const diff = S.sheet.diff; try { await applySync(diff); } catch (e) { openSheet({ type: 'message', title: 'Se ha cortado', text: 'La sincronización no ha terminado. Lo que ya se guardó está a salvo; vuelve a pulsar sincronizar para continuar.' }); } break; }
     case 'sync-nothing': await setDoc(doc(db, 'members', S.user.uid), { lastSync: Date.now() }, { merge: true }); closeSheet(); break;
     case 'close-sheet': if (S.sheet && S.sheet.type !== 'progress') closeSheet(); break;
@@ -790,7 +810,7 @@ document.addEventListener('click', async (ev) => {
       break;
     }
     case 'kindle': { const b = S.books.get(d.id); openSheet({ type: 'kindle', id: b.id, title: b.title, file: null }); break; }
-    case 'kindle-pick': document.getElementById('kindleInput').value = ''; document.getElementById('kindleInput').click(); break;
+    case 'kindle-pick': freshInput('kindleInput', false).click(); break;
     case 'kindle-share': {
       const f = S.sheet.file;
       try { await navigator.share({ files: [f] }); closeSheet(); } catch (e) { if (e.name !== 'AbortError') toast('Este iPhone no permite compartir el archivo desde aquí.'); }
