@@ -697,7 +697,7 @@ async function googleBooksDescription(b) {
   if (t) tries.push('intitle:"' + t + '"' + (lastName ? ' inauthor:' + lastName : ''));
   for (const q of tries) {
     try {
-      const r = await fetch('https://www.googleapis.com/books/v1/volumes?maxResults=5&printType=books&q=' + encodeURIComponent(q));
+      const r = await withTimeout(fetch('https://www.googleapis.com/books/v1/volumes?maxResults=5&printType=books&q=' + encodeURIComponent(q)), 12000, 'Google Books');
       if (!r.ok) continue;
       const j = await r.json();
       for (const it of (j.items || [])) {
@@ -726,22 +726,31 @@ Devuelve un array JSON con un objeto por libro: {"id", "sinopsis", "generos"}.
 
 ${items.map((x) => `### id: ${x.id}\nTítulo: ${x.title}\nAutor: ${x.author || 'desconocido'}\nTEXTO DE ORIGEN:\n${x.text}`).join('\n\n')}`;
 }
+function withTimeout(p, ms, label) {
+  return Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(label + ': no responde (tiempo agotado)')), ms))]);
+}
+function aiStatus(text) { if (S.sheet && S.sheet.type === 'aiprogress') { S.sheet.current = text; renderSheet(); } }
 async function aiCall(items) {
+  let lastErr = null;
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
-      const model = await aiModel();
-      const res = await model.generateContent(aiPrompt(items));
+      aiStatus('Esperando a la IA (' + AI_MODELS[_aiModelIdx] + ', intento ' + (attempt + 1) + ')…');
+      const model = await withTimeout(aiModel(), 20000, 'Carga de la IA');
+      const res = await withTimeout(model.generateContent(aiPrompt(items)), 90000, 'IA');
       const arr = JSON.parse(res.response.text());
       return Array.isArray(arr) ? arr : [];
     } catch (e) {
+      lastErr = e;
       const msg = String(e && (e.message || e.code) || e);
-      if (/404|not found|not supported/i.test(msg) && _aiModelIdx < AI_MODELS.length - 1) { _aiModelIdx++; _aiModel = null; continue; }
-      if (/429|quota|exhausted|rate/i.test(msg)) { await sleep(35000 * (attempt + 1)); continue; }
-      if (attempt < 1) { await sleep(4000); continue; }
+      if (/404|not found|not supported|is not available/i.test(msg) && _aiModelIdx < AI_MODELS.length - 1) { _aiModelIdx++; _aiModel = null; continue; }
+      if (/429|quota|exhausted|rate/i.test(msg) && attempt < 3) {
+        for (let w = 30; w > 0; w -= 5) { aiStatus('Google pide ir más despacio: reintento en ' + w + ' s'); await sleep(5000); if (S.aiStop) throw new Error('Parado'); }
+        continue;
+      }
       throw e;
     }
   }
-  throw new Error('La IA no responde ahora mismo');
+  throw lastErr || new Error('La IA no responde ahora mismo');
 }
 async function runSynopses() {
   S.aiStop = false;
@@ -749,6 +758,8 @@ async function runSynopses() {
   const total = list.length;
   let done = 0; let made = 0; let noSource = 0;
   const show = (current) => { S.sheet = { type: 'aiprogress', done, total, made, noSource, current }; renderSheet(); };
+  show('Comprobando la conexión con la IA…');
+  await aiCall([{ id: 'prueba', title: 'Prueba', author: '', text: 'Un joven marinero naufraga en una isla desierta y aprende a sobrevivir con lo que encuentra mientras espera ser rescatado.' }]);
   show('Preparando…');
   // 1. Buscar el texto de origen de cada libro
   const ready = [];
@@ -960,7 +971,7 @@ document.addEventListener('click', async (ev) => {
     case 'sort': S.sort = { recientes: 'titulo', titulo: 'autor', autor: 'recientes' }[S.sort]; render(); break;
     case 'settings': openSheet({ type: 'settings' }); break;
     case 'dups': openSheet({ type: 'dups' }); break;
-    case 'ai-run': try { await runSynopses(); } catch (e) { openSheet({ type: 'message', title: 'Se ha parado', text: 'La IA no ha podido seguir (' + (e && (e.code || e.message) || 'error') + '). Lo ya hecho está guardado; vuelve a intentarlo más tarde desde Ajustes.' }); } break;
+    case 'ai-run': try { await runSynopses(); } catch (e) { openSheet({ type: 'message', title: S.aiStop ? 'Parado' : 'Se ha parado', text: S.aiStop ? 'Lo ya hecho está guardado. Puedes seguir cuando quieras desde Ajustes.' : 'La IA no ha podido seguir. Lo ya hecho está guardado. Detalle del error: ' + String((e && (e.code ? e.code + ' — ' : '') + (e.message || '')) || e).slice(0, 400) }); } break;
     case 'ai-stop': S.aiStop = true; toast('Parando al terminar este grupo…'); break;
     case 'to-top': { const ly = document.querySelector('#layer .layer'); if (ly) ly.scrollTo({ top: 0, behavior: 'smooth' }); else window.scrollTo({ top: 0, behavior: 'smooth' }); break; }
     case 'invite': try { await createInvite(); } catch (e) { toast('No se ha podido crear el código.'); } break;
