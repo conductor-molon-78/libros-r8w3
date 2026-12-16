@@ -8,10 +8,17 @@ import {
   initializeFirestore, persistentLocalCache, persistentSingleTabManager,
   doc, getDoc, setDoc, deleteDoc, collection, onSnapshot, writeBatch, getDocs
 } from './lib/firebase-firestore.js';
+import { initializeAppCheck, ReCaptchaEnterpriseProvider } from './lib/firebase-app-check.js';
 import { firebaseConfig } from './firebase-config.js';
 import { readEpub, titleFromFilename, cleanHtml } from './epub.js';
 
 const app = initializeApp(firebaseConfig);
+// App Check con reCAPTCHA Enterprise (Fraud Defense): demuestra a Google que las peticiones vienen de esta app.
+// La clave del sitio es pública (no es un secreto).
+const RECAPTCHA_SITE_KEY = '6LfsV0kuAAAAAEEFSxwRqvzIwTEye8vhNvtAy5ou';
+try {
+  initializeAppCheck(app, { provider: new ReCaptchaEnterpriseProvider(RECAPTCHA_SITE_KEY), isTokenAutoRefreshEnabled: true });
+} catch (e) { console.warn('App Check no se pudo iniciar', e); }
 const auth = getAuth(app);
 let db;
 try {
@@ -530,6 +537,7 @@ function sheetSettings() {
       ${isAdmin() && dupGroups().length ? `<button class="li" style="border:none;text-align:left;color:var(--text)" data-act="dups"><span class="tx"><b>Libros repetidos (${dupGroups().length})</b><span>Ver dónde está cada copia en Dropbox</span></span></button>` : ''}
       <button class="li" style="border:none;text-align:left;color:var(--text)" data-act="backup"><span class="tx"><b>Copia de seguridad</b><span>Guarda tus lecturas${isAdmin() ? ' y el catálogo' : ''} en un archivo</span></span></button>
       <button class="li" style="border:none;text-align:left;color:var(--text)" data-act="logout"><span class="tx"><b>Cerrar sesión</b><span>Podrás volver a entrar con Google</span></span></button>
+      <p style="margin:14px 4px 0;font-size:12px;color:var(--text-2,#666)">Protegido por reCAPTCHA de Google: <a href="https://policies.google.com/privacy" target="_blank" rel="noopener">Privacidad</a> · <a href="https://policies.google.com/terms" target="_blank" rel="noopener">Condiciones</a></p>
     </div>
     <button class="btn btn-text btn-block" style="margin-top:10px" data-act="close-sheet">Cerrar</button>`;
 }
