@@ -9,7 +9,7 @@ import {
   doc, getDoc, setDoc, deleteDoc, collection, onSnapshot, writeBatch, getDocs
 } from './lib/firebase-firestore.js';
 import { firebaseConfig } from './firebase-config.js';
-import { readEpub, titleFromFilename } from './epub.js';
+import { readEpub, titleFromFilename, cleanHtml } from './epub.js';
 
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
@@ -396,7 +396,7 @@ function layerDetail(id) {
   const st = statusOf(id);
   const fin = finishedOf(id);
   const syn = (b.synopsis || '').trim();
-  const src = { epub: 'Descripción del propio libro', manual: 'Escrita a mano' }[b.synopsisSource] || '';
+  const src = { epub: 'Descripción del propio libro', manual: 'Escrita a mano', 'epub+ia': 'Descripción del propio libro, resumida con IA', 'googlebooks+ia': 'Google Books, resumida con IA' }[b.synopsisSource] || '';
   return `<div class="layer" role="dialog" aria-label="${esc(b.title)}"><div class="layer-inner">
     <div class="row">
       <button class="icon-btn" data-act="close-layer" aria-label="Volver">${I.back}</button>
@@ -487,8 +487,9 @@ function renderSheet() {
   else if (sh.type === 'dups') body = `<h2>Libros repetidos</h2><p class="lead">Estos libros están en más de un archivo de tu carpeta Libros. En la app solo se muestra uno, pero para limpiarlo del todo borra en Dropbox la copia que sobre y vuelve a sincronizar.</p>
       <div class="list">${dupGroups().map((g) => `<div class="li" style="flex-direction:column;align-items:flex-start;gap:4px"><b style="font-size:15px">${esc(g[0].title)}</b>${g.map((b) => `<span style="font-size:13px;color:var(--text-3);word-break:break-all">Libros/${esc(b.path || '')}</span>`).join('')}</div>`).join('')}</div>
       <button class="btn btn-primary btn-block" style="margin-top:18px" data-act="close-sheet">Entendido</button>`;
+  else if (sh.type === 'aiprogress') body = `<h2>Escribiendo sinopsis…</h2><p class="lead">Deja la app abierta y la pantalla encendida. Si se corta, vuelve a pulsar «Completar sinopsis» y seguirá donde lo dejó.</p><div class="bar" style="margin-top:18px"><div style="width:${Math.round(sh.done / Math.max(1, sh.total) * 100)}%"></div></div><p class="progress-num">${sh.done} de ${sh.total} · ${sh.made} escritas${sh.noSource ? ' · ' + sh.noSource + ' sin información' : ''}</p><p class="progress-num" style="font-size:13px">${esc(sh.current || '')}</p><button class="btn btn-text btn-block" style="margin-top:8px" data-act="ai-stop">Parar</button>`;
   else if (sh.type === 'message') body = `<h2>${esc(sh.title)}</h2><p class="lead">${esc(sh.text)}</p><button class="btn btn-primary btn-block" style="margin-top:18px" data-act="close-sheet">Entendido</button>`;
-  el.innerHTML = `<div class="scrim" data-act="${sh.type === 'progress' ? '' : 'close-sheet'}"></div><section class="sheet" role="dialog"><div class="handle"></div>${body}</section>`;
+  el.innerHTML = `<div class="scrim" data-act="${sh.type === 'progress' || sh.type === 'aiprogress' ? '' : 'close-sheet'}"></div><section class="sheet" role="dialog"><div class="handle"></div>${body}</section>`;
 }
 function liRow(kind, title, sub, n, names) {
   const map = { add: ['var(--ok-chip)', 'var(--on-ok)', I.plus], mod: ['var(--primary-soft)', 'var(--on-primary-soft)', I.sync.replace('width="26" height="26"', 'width="20" height="20"')], del: ['var(--danger-chip)', 'var(--on-danger)', I.minus], same: ['var(--tonal)', 'var(--text)', I.check] }[kind];
@@ -525,6 +526,7 @@ function sheetSettings() {
   return `<h2>Ajustes</h2><p class="lead">${esc(S.user.displayName || '')} · ${esc(S.user.email || '')}<br>${isAdmin() ? 'Administrador de la biblioteca' : 'Lector'}</p>
     <div class="list">
       ${isAdmin() ? `<button class="li" style="border:none;text-align:left;color:var(--text)" data-act="invite"><span class="tx"><b>Invitar a tu pareja</b><span>Crea un código de invitación de un solo uso</span></span></button>` : ''}
+      ${isAdmin() && pendingAiCount() ? `<button class="li" style="border:none;text-align:left;color:var(--text)" data-act="ai-run"><span class="tx"><b>Completar sinopsis con IA (${pendingAiCount()})</b><span>Resume la descripción de cada libro en 6-8 líneas, sin spoilers</span></span></button>` : ''}
       ${isAdmin() && dupGroups().length ? `<button class="li" style="border:none;text-align:left;color:var(--text)" data-act="dups"><span class="tx"><b>Libros repetidos (${dupGroups().length})</b><span>Ver dónde está cada copia en Dropbox</span></span></button>` : ''}
       <button class="li" style="border:none;text-align:left;color:var(--text)" data-act="backup"><span class="tx"><b>Copia de seguridad</b><span>Guarda tus lecturas${isAdmin() ? ' y el catálogo' : ''} en un archivo</span></span></button>
       <button class="li" style="border:none;text-align:left;color:var(--text)" data-act="logout"><span class="tx"><b>Cerrar sesión</b><span>Podrás volver a entrar con Google</span></span></button>
@@ -654,6 +656,141 @@ function pickFolder() {
   const inp = freshInput('folderInput', true);
   openSheet({ type: 'waiting' });
   inp.click();
+}
+
+// ---------- Sinopsis con IA (solo administrador) ----------
+const AI_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.5-flash'];
+let _aiModel = null; let _aiModelIdx = 0;
+async function aiModel() {
+  if (_aiModel) return _aiModel;
+  const m = await import('./lib/firebase-ai.js');
+  const ai = m.getAI(app, { backend: new m.GoogleAIBackend() });
+  const S_ = m.Schema;
+  _aiModel = m.getGenerativeModel(ai, {
+    model: AI_MODELS[_aiModelIdx],
+    generationConfig: {
+      temperature: 0.3,
+      responseMimeType: 'application/json',
+      responseSchema: S_.array({ items: S_.object({ properties: {
+        id: S_.string(), sinopsis: S_.string(), generos: S_.array({ items: S_.string() })
+      } }) })
+    }
+  });
+  return _aiModel;
+}
+function needsSynopsis(b) { return b.synopsisSource !== 'manual' && !b.aiDone; }
+function pendingAiCount() { return booksArr().filter(needsSynopsis).length; }
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function similar(a, b) {
+  const wa = norm(a).replace(/[^a-z0-9 ]/g, ' ').split(/\s+/).filter((w) => w.length > 3);
+  const nb = norm(b);
+  if (!wa.length) return norm(a).trim() === nb.trim();
+  const hit = wa.filter((w) => nb.includes(w)).length;
+  return hit / wa.length >= 0.6;
+}
+async function googleBooksDescription(b) {
+  const tries = [];
+  if (b.isbn) tries.push('isbn:' + b.isbn);
+  const t = (b.title || '').replace(/[\[\](){}:]/g, ' ').trim();
+  const lastName = (b.author || '').split(/\s+/).pop() || '';
+  if (t) tries.push('intitle:"' + t + '"' + (lastName ? ' inauthor:' + lastName : ''));
+  for (const q of tries) {
+    try {
+      const r = await fetch('https://www.googleapis.com/books/v1/volumes?maxResults=5&printType=books&q=' + encodeURIComponent(q));
+      if (!r.ok) continue;
+      const j = await r.json();
+      for (const it of (j.items || [])) {
+        const v = it.volumeInfo || {};
+        if (!v.description) continue;
+        const okTitle = similar(b.title, (v.title || '') + ' ' + (v.subtitle || ''));
+        const okAuthor = !lastName || (v.authors || []).some((a) => norm(a).includes(norm(lastName)));
+        if (q.startsWith('isbn:') || (okTitle && okAuthor)) {
+          return { text: cleanHtml(v.description).slice(0, 4000), categories: v.categories || [] };
+        }
+      }
+    } catch (e) { /* se prueba la siguiente búsqueda */ }
+  }
+  return null;
+}
+function aiPrompt(items) {
+  return `Eres un librero que escribe sinopsis en español de España para ayudar a decidir qué libro leer.
+Para cada libro te doy un TEXTO DE ORIGEN (descripción de la editorial o de Google Books). Escribe una sinopsis siguiendo estas reglas:
+- Usa SOLO la información del texto de origen. No añadas datos, nombres ni hechos que no estén en él. No uses lo que tú sepas del libro.
+- Entre 70 y 110 palabras, en uno o dos párrafos, en tercera persona y con un tono atractivo.
+- Explica de qué trata y presenta el planteamiento, sin spoilers: nunca reveles finales, muertes, culpables, giros ni secretos.
+- Quita frases de marketing (premios, ventas, «el gran éxito de…») y citas de prensa.
+- Si el texto de origen no describe la trama o el contenido del libro (por ejemplo, solo habla del autor o es demasiado pobre), devuelve sinopsis vacía "".
+- En "generos" elige de 0 a 3 géneros SOLO de esta lista y solo si el texto lo justifica: ${GENRE_NAMES.join(', ')}.
+Devuelve un array JSON con un objeto por libro: {"id", "sinopsis", "generos"}.
+
+${items.map((x) => `### id: ${x.id}\nTítulo: ${x.title}\nAutor: ${x.author || 'desconocido'}\nTEXTO DE ORIGEN:\n${x.text}`).join('\n\n')}`;
+}
+async function aiCall(items) {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      const model = await aiModel();
+      const res = await model.generateContent(aiPrompt(items));
+      const arr = JSON.parse(res.response.text());
+      return Array.isArray(arr) ? arr : [];
+    } catch (e) {
+      const msg = String(e && (e.message || e.code) || e);
+      if (/404|not found|not supported/i.test(msg) && _aiModelIdx < AI_MODELS.length - 1) { _aiModelIdx++; _aiModel = null; continue; }
+      if (/429|quota|exhausted|rate/i.test(msg)) { await sleep(35000 * (attempt + 1)); continue; }
+      if (attempt < 1) { await sleep(4000); continue; }
+      throw e;
+    }
+  }
+  throw new Error('La IA no responde ahora mismo');
+}
+async function runSynopses() {
+  S.aiStop = false;
+  const list = booksArr().filter(needsSynopsis);
+  const total = list.length;
+  let done = 0; let made = 0; let noSource = 0;
+  const show = (current) => { S.sheet = { type: 'aiprogress', done, total, made, noSource, current }; renderSheet(); };
+  show('Preparando…');
+  // 1. Buscar el texto de origen de cada libro
+  const ready = [];
+  for (const b of list) {
+    if (S.aiStop) break;
+    let text = (b.synopsis || '').trim(); let origin = 'epub'; let cats = [];
+    if (text.length < 120) {
+      show('Buscando: ' + b.title);
+      const gb = await googleBooksDescription(b);
+      if (gb && gb.text.length >= 120) { text = gb.text; origin = 'googlebooks'; cats = gb.categories; } else text = '';
+    }
+    if (!text) {
+      noSource++; done++;
+      try { await setDoc(doc(db, 'books', b.id), { ...b, aiDone: true, synopsisSource: b.synopsis ? b.synopsisSource : '' }); } catch (e) { /* se reintentará */ }
+      continue;
+    }
+    ready.push({ b, text, origin, cats });
+    if (ready.length >= 6) { await processBatch(ready.splice(0)); }
+  }
+  if (ready.length && !S.aiStop) await processBatch(ready.splice(0));
+  async function processBatch(batch) {
+    show(batch.map((x) => x.b.title).join(' · '));
+    const out = await aiCall(batch.map((x) => ({ id: x.b.id, title: x.b.title, author: x.b.author, text: x.text })));
+    const byId = new Map(out.map((o) => [o.id, o]));
+    const wb = writeBatch(db);
+    for (const x of batch) {
+      const o = byId.get(x.b.id) || {};
+      const syn = String(o.sinopsis || '').trim();
+      const gens = (o.generos || []).filter((g) => GENRE_NAMES.includes(g));
+      const genres = x.b.genresEdited ? x.b.genres : Array.from(new Set([...(x.b.genres || []), ...gens])).slice(0, 4);
+      const upd = { ...x.b, genres, aiDone: true, sourceText: x.text.slice(0, 4000), updatedAt: Date.now() };
+      if (syn) { upd.synopsis = syn.slice(0, 1500); upd.synopsisSource = x.origin + '+ia'; made++; }
+      else if (x.origin === 'googlebooks') { upd.synopsis = ''; upd.synopsisSource = ''; }
+      wb.set(doc(db, 'books', x.b.id), upd);
+      done++;
+    }
+    await wb.commit();
+    show('');
+    await sleep(4500);
+  }
+  S.sheet = { type: 'message', title: S.aiStop ? 'Parado' : 'Sinopsis listas', text: `${made} sinopsis nuevas o mejoradas. ${noSource ? noSource + ' libros siguen pendientes porque no hay información fiable sobre ellos.' : ''}`.trim() };
+  renderSheet();
 }
 
 // ---------- Lecturas ----------
@@ -817,12 +954,14 @@ document.addEventListener('click', async (ev) => {
     case 'sync': pickFolder(); break;
     case 'sync-apply': { const diff = S.sheet.diff; try { await applySync(diff); } catch (e) { openSheet({ type: 'message', title: 'Se ha cortado', text: 'La sincronización no ha terminado. Lo que ya se guardó está a salvo; vuelve a pulsar sincronizar para continuar.' }); } break; }
     case 'sync-nothing': await setDoc(doc(db, 'members', S.user.uid), { lastSync: Date.now() }, { merge: true }); closeSheet(); break;
-    case 'close-sheet': if (S.sheet && S.sheet.type !== 'progress') closeSheet(); break;
+    case 'close-sheet': if (S.sheet && S.sheet.type !== 'progress' && S.sheet.type !== 'aiprogress') closeSheet(); break;
     case 'close-layer': closeLayer(); break;
     case 'search': openLayer({ type: 'search', q: '' }); break;
     case 'sort': S.sort = { recientes: 'titulo', titulo: 'autor', autor: 'recientes' }[S.sort]; render(); break;
     case 'settings': openSheet({ type: 'settings' }); break;
     case 'dups': openSheet({ type: 'dups' }); break;
+    case 'ai-run': try { await runSynopses(); } catch (e) { openSheet({ type: 'message', title: 'Se ha parado', text: 'La IA no ha podido seguir (' + (e && (e.code || e.message) || 'error') + '). Lo ya hecho está guardado; vuelve a intentarlo más tarde desde Ajustes.' }); } break;
+    case 'ai-stop': S.aiStop = true; toast('Parando al terminar este grupo…'); break;
     case 'to-top': { const ly = document.querySelector('#layer .layer'); if (ly) ly.scrollTo({ top: 0, behavior: 'smooth' }); else window.scrollTo({ top: 0, behavior: 'smooth' }); break; }
     case 'invite': try { await createInvite(); } catch (e) { toast('No se ha podido crear el código.'); } break;
     case 'backup': closeSheet(); backup(); break;
