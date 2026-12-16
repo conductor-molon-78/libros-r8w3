@@ -78,7 +78,7 @@ const S = {
   user: null, role: null, adminUid: null, adminLastSync: null,
   books: new Map(), covers: new Map(), reading: new Map(),
   tab: 'biblioteca', sort: 'recientes', genreState: 'todos',
-  layer: null, sheet: null, unsub: [], loaded: { books: false }
+  layer: null, sheet: null, unsub: [], loaded: { books: false }, dataVersion: 0
 };
 const root = document.getElementById('app');
 
@@ -119,7 +119,28 @@ function statusOf(id) {
   return r.status || 'pendiente';
 }
 function finishedOf(id) { const r = S.reading.get(id); return statusOf(id) === 'leido' ? (r.finishedAt || '') : ''; }
-function booksArr() { return Array.from(S.books.values()); }
+function dupKey(b) { return norm(b.title).replace(/[^a-z0-9]+/g, ' ').trim() + '|' + norm(b.author).replace(/[^a-z0-9]+/g, ' ').trim(); }
+// Grupos de libros repetidos (mismo título y autor en archivos distintos).
+function dupGroups() {
+  const m = new Map();
+  for (const b of S.books.values()) { const k = dupKey(b); if (!m.has(k)) m.set(k, []); m.get(k).push(b); }
+  return Array.from(m.values()).filter((g) => g.length > 1);
+}
+// Se muestra un solo ejemplar de cada libro: el que tenga lectura marcada o, si no, el primero que se añadió.
+let _visCache = null; let _visStamp = '';
+function booksArr() {
+  const stamp = S.books.size + ':' + S.reading.size + ':' + S.dataVersion;
+  if (_visCache && _visStamp === stamp) return _visCache;
+  const best = new Map();
+  for (const b of S.books.values()) {
+    const k = dupKey(b); const cur = best.get(k);
+    if (!cur) { best.set(k, b); continue; }
+    const score = (x) => (S.reading.has(x.id) ? 0 : 1) * 1e15 + (x.addedAt || 0);
+    if (score(b) < score(cur) || (score(b) === score(cur) && b.id < cur.id)) best.set(k, b);
+  }
+  _visCache = Array.from(best.values()); _visStamp = stamp;
+  return _visCache;
+}
 function sorted(list) {
   const arr = list.slice();
   if (S.sort === 'titulo') arr.sort((a, b) => norm(a.title).localeCompare(norm(b.title)));
@@ -129,7 +150,7 @@ function sorted(list) {
 }
 function counts() {
   const c = { pendiente: 0, leyendo: 0, leido: 0 };
-  for (const b of S.books.values()) c[statusOf(b.id)]++;
+  for (const b of booksArr()) c[statusOf(b.id)]++;
   return c;
 }
 function isAdmin() { return S.role === 'admin'; }
@@ -152,7 +173,7 @@ function coverHtml(b, extraClass = '', badge = true) {
   const img = data && /^data:image\/jpeg;base64,/.test(data)
     ? `<img src="${data}" alt="" loading="lazy">`
     : `<span class="ph" style="background:${hashColor(b.id)}"><span class="line"></span><span class="pt">${esc(b.title)}</span><span class="pa">${esc(b.author)}</span></span>`;
-  const bd = !badge ? '' : st === 'leido' ? `<span class="badge-read" aria-label="Leído">${I.check}</span>` : st === 'leyendo' ? '<span class="badge-reading">Leyendo</span>' : '';
+  const bd = !badge ? '' : st === 'leido' ? '<span class="ribbon-read">LEÍDO</span>' : st === 'leyendo' ? '<span class="ribbon-read ribbon-reading">LEYENDO</span>' : '';
   return `<span class="cover ${extraClass}" data-cover="${esc(b.id)}">${img}${bd}</span>`;
 }
 function bookCard(b) {
@@ -224,7 +245,8 @@ function dock() {
       <button class="${t === 'estadisticas' ? 'on' : ''}" data-tab="estadisticas">Estadísticas</button>
     </nav>
     <button class="search-fab" data-act="search" aria-label="Buscar">${I.search}</button>
-  </div>`;
+  </div>
+  <button id="toTop" class="to-top" data-act="to-top" aria-label="Volver arriba"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="6 11 12 5 18 11"/></svg>Arriba</button>`;
 }
 
 function viewLibrary() {
@@ -267,7 +289,7 @@ function viewLibrary() {
 function genreCounts() {
   const res = new Map(GENRE_NAMES.map((n) => [n, 0]));
   let none = 0;
-  for (const b of S.books.values()) {
+  for (const b of booksArr()) {
     if (S.genreState !== 'todos' && statusOf(b.id) !== S.genreState) continue;
     const gs = (b.genres || []).filter((g) => res.has(g));
     if (!gs.length) none++;
@@ -295,10 +317,10 @@ function viewGenres() {
 
 function viewStats() {
   const c = counts();
-  const total = S.books.size;
+  const total = booksArr().length;
   const year = new Date().getFullYear();
   const perYear = new Map();
-  for (const b of S.books.values()) {
+  for (const b of booksArr()) {
     const f = finishedOf(b.id);
     if (f) { const y = Number(f.slice(0, 4)); perYear.set(y, (perYear.get(y) || 0) + 1); }
   }
@@ -462,6 +484,9 @@ function renderSheet() {
       ${sh.file ? `<button class="btn btn-primary btn-block" style="margin-top:18px" data-act="kindle-share">${I.send}Compartir «${esc(sh.file.name)}»</button>` : `<button class="btn btn-primary btn-block" style="margin-top:18px" data-act="kindle-pick">Elegir el archivo</button>`}
       <button class="btn btn-text btn-block" data-act="close-sheet">Cancelar</button>`;
   else if (sh.type === 'waiting') body = `<h2>Elige la carpeta</h2><p class="lead">En Archivos: Explorar → Dropbox → Libros y toca «Abrir».</p><p class="note">${I.info}<span>Después, el iPhone descargará los libros de Dropbox. Con muchos libros puede tardar unos minutos: deja la pantalla encendida y no cierres la app. Cuando termine, verás el resumen de cambios.</span></p><button class="btn btn-text btn-block" style="margin-top:12px" data-act="close-sheet">Cancelar</button>`;
+  else if (sh.type === 'dups') body = `<h2>Libros repetidos</h2><p class="lead">Estos libros están en más de un archivo de tu carpeta Libros. En la app solo se muestra uno, pero para limpiarlo del todo borra en Dropbox la copia que sobre y vuelve a sincronizar.</p>
+      <div class="list">${dupGroups().map((g) => `<div class="li" style="flex-direction:column;align-items:flex-start;gap:4px"><b style="font-size:15px">${esc(g[0].title)}</b>${g.map((b) => `<span style="font-size:13px;color:var(--text-3);word-break:break-all">Libros/${esc(b.path || '')}</span>`).join('')}</div>`).join('')}</div>
+      <button class="btn btn-primary btn-block" style="margin-top:18px" data-act="close-sheet">Entendido</button>`;
   else if (sh.type === 'message') body = `<h2>${esc(sh.title)}</h2><p class="lead">${esc(sh.text)}</p><button class="btn btn-primary btn-block" style="margin-top:18px" data-act="close-sheet">Entendido</button>`;
   el.innerHTML = `<div class="scrim" data-act="${sh.type === 'progress' ? '' : 'close-sheet'}"></div><section class="sheet" role="dialog"><div class="handle"></div>${body}</section>`;
 }
@@ -500,6 +525,7 @@ function sheetSettings() {
   return `<h2>Ajustes</h2><p class="lead">${esc(S.user.displayName || '')} · ${esc(S.user.email || '')}<br>${isAdmin() ? 'Administrador de la biblioteca' : 'Lector'}</p>
     <div class="list">
       ${isAdmin() ? `<button class="li" style="border:none;text-align:left;color:var(--text)" data-act="invite"><span class="tx"><b>Invitar a tu pareja</b><span>Crea un código de invitación de un solo uso</span></span></button>` : ''}
+      ${isAdmin() && dupGroups().length ? `<button class="li" style="border:none;text-align:left;color:var(--text)" data-act="dups"><span class="tx"><b>Libros repetidos (${dupGroups().length})</b><span>Ver dónde está cada copia en Dropbox</span></span></button>` : ''}
       <button class="li" style="border:none;text-align:left;color:var(--text)" data-act="backup"><span class="tx"><b>Copia de seguridad</b><span>Guarda tus lecturas${isAdmin() ? ' y el catálogo' : ''} en un archivo</span></span></button>
       <button class="li" style="border:none;text-align:left;color:var(--text)" data-act="logout"><span class="tx"><b>Cerrar sesión</b><span>Podrás volver a entrar con Google</span></span></button>
     </div>
@@ -558,7 +584,7 @@ async function onFolderPicked(fileList) {
     else if (b.size !== e.file.size || b.mtime !== e.file.lastModified) modified.push(e);
     else same++;
   }
-  const removed = booksArr().filter((b) => !seen.has(b.id));
+  const removed = Array.from(S.books.values()).filter((b) => !seen.has(b.id));
   openSheet({ type: 'summary', folder, diff: { added, modified, removed, same, total: seen.size } });
 }
 
@@ -696,7 +722,7 @@ async function enterApp(role) {
   S.books.clear(); S.covers.clear(); S.reading.clear();
   render();
   let t = null;
-  const later = () => { clearTimeout(t); t = setTimeout(() => render(), 60); };
+  const later = () => { S.dataVersion++; clearTimeout(t); t = setTimeout(() => render(), 60); };
   S.unsub.push(onSnapshot(collection(db, 'books'), (snap) => {
     snap.docChanges().forEach((ch) => { if (ch.type === 'removed') S.books.delete(ch.doc.id); else S.books.set(ch.doc.id, { ...ch.doc.data(), id: ch.doc.id }); });
     S.loaded.books = true; later();
@@ -764,7 +790,7 @@ document.addEventListener('click', async (ev) => {
   const t = ev.target.closest('[data-act],[data-tab],[data-open],[data-list],[data-genre],[data-gstate],[data-status],[data-sgenre],[data-egenre]');
   if (!t) return;
   const d = t.dataset;
-  if (d.tab) { S.tab = d.tab; window.scrollTo(0, 0); render(); return; }
+  if (d.tab) { if (S.tab === d.tab) { window.scrollTo({ top: 0, behavior: 'smooth' }); return; } S.tab = d.tab; window.scrollTo(0, 0); render(); return; }
   if (d.open) {
     ev.stopPropagation();
     const prev = S.layer && S.layer.type !== 'detail' ? { ...S.layer, keepScroll: true } : (S.layer && S.layer.prev) || null;
@@ -796,6 +822,8 @@ document.addEventListener('click', async (ev) => {
     case 'search': openLayer({ type: 'search', q: '' }); break;
     case 'sort': S.sort = { recientes: 'titulo', titulo: 'autor', autor: 'recientes' }[S.sort]; render(); break;
     case 'settings': openSheet({ type: 'settings' }); break;
+    case 'dups': openSheet({ type: 'dups' }); break;
+    case 'to-top': { const ly = document.querySelector('#layer .layer'); if (ly) ly.scrollTo({ top: 0, behavior: 'smooth' }); else window.scrollTo({ top: 0, behavior: 'smooth' }); break; }
     case 'invite': try { await createInvite(); } catch (e) { toast('No se ha podido crear el código.'); } break;
     case 'backup': closeSheet(); backup(); break;
     case 'suggest': openSheet({ type: 'suggest', genre: 'Cualquiera', picks: pickSuggestions('Cualquiera') }); break;
@@ -839,6 +867,15 @@ document.addEventListener('keydown', (ev) => {
   if (ev.key === 'Escape') { if (S.sheet) closeSheet(); else if (S.layer) closeLayer(); }
   if (ev.key === 'Enter' && ev.target.id === 'code') joinWithCode(ev.target.value);
 });
+
+function updateToTop() {
+  const btn = document.getElementById('toTop'); if (!btn) return;
+  const ly = document.querySelector('#layer .layer');
+  const y = ly ? ly.scrollTop : window.scrollY;
+  btn.classList.toggle('show', y > 900);
+}
+window.addEventListener('scroll', updateToTop, { passive: true });
+document.addEventListener('scroll', (e) => { if (e.target && e.target.classList && e.target.classList.contains('layer')) updateToTop(); }, { passive: true, capture: true });
 
 (async () => {
   try { await setPersistence(auth, browserLocalPersistence); } catch (e) { /* nada */ }
